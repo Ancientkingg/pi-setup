@@ -457,7 +457,6 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("agent_end", (_event, ctx) => {
-    sessionGeneration += 1;
     void queueUpdate(ctx);
   });
 

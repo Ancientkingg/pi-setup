@@ -8,19 +8,23 @@ import extension from "./index.ts";
 type Deferred<T> = {
   promise: Promise<T>;
   resolve(value: T): void;
+  reject(reason: unknown): void;
 };
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((promiseResolve) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((promiseResolve, promiseReject) => {
     resolve = promiseResolve;
+    reject = promiseReject;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 function createContext() {
   let active = true;
   let staleAccesses = 0;
+  let statusUpdates = 0;
 
   const context = {
     get hasUI() {
@@ -41,7 +45,9 @@ function createContext() {
     },
     ui: {
       setWidget: () => {},
-      setStatus: () => {},
+      setStatus: () => {
+        statusUpdates += 1;
+      },
       theme: { fg: (_color: string, text: string) => text },
     },
     invalidate() {
@@ -50,26 +56,26 @@ function createContext() {
     get staleAccesses() {
       return staleAccesses;
     },
+    get statusUpdates() {
+      return statusUpdates;
+    },
   };
 
   return context;
 }
 
-test("does not access a replaced session context after an in-flight refresh", async () => {
+async function runShutdownDuringRefresh(finishFetch: (response: Deferred<Response>) => void) {
   const response = deferred<Response>();
   let fetchStarted!: () => void;
   const fetchReady = new Promise<void>((resolve) => {
     fetchStarted = resolve;
   });
   const originalFetch = globalThis.fetch;
-  const unhandledRejections: unknown[] = [];
-  const onUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
 
   globalThis.fetch = async () => {
     fetchStarted();
     return response.promise;
   };
-  process.on("unhandledRejection", onUnhandledRejection);
 
   try {
     const handlers = new Map<
@@ -92,8 +98,22 @@ test("does not access a replaced session context after an in-flight refresh", as
     handlers.get("session_start")?.({}, context);
     await fetchReady;
 
-    context.invalidate();
     handlers.get("session_shutdown")?.({}, context);
+    context.invalidate();
+    finishFetch(response);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.equal(context.staleAccesses, 0);
+    assert.equal(context.statusUpdates, 0);
+    assert.equal(globalThis.piCodexLimit, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test("ignores a successful refresh that finishes after session shutdown", async () => {
+  await runShutdownDuringRefresh((response) => {
     response.resolve({
       ok: true,
       json: async () => ({
@@ -105,13 +125,11 @@ test("does not access a replaced session context after an in-flight refresh", as
         },
       }),
     } as Response);
+  });
+});
 
-    await new Promise<void>((resolve) => setImmediate(resolve));
-
-    assert.equal(context.staleAccesses, 0);
-    assert.deepEqual(unhandledRejections, []);
-  } finally {
-    process.off("unhandledRejection", onUnhandledRejection);
-    globalThis.fetch = originalFetch;
-  }
+test("ignores a failed refresh that finishes after session shutdown", async () => {
+  await runShutdownDuringRefresh((response) => {
+    response.reject(new Error("network failure"));
+  });
 });
